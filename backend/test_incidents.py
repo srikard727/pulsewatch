@@ -1,0 +1,72 @@
+import os
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from fastapi.testclient import TestClient
+import main
+
+@pytest.fixture(params=['sqlite', 'postgresql'])
+def db(request, tmp_path, monkeypatch):
+    url = os.getenv('INCIDENT_TEST_DATABASE_URL') if request.param == 'postgresql' else f'sqlite:///{tmp_path}/test.db'
+    if not url:
+        pytest.skip('Dedicated PostgreSQL test database required')
+    engine = create_engine(url)
+    main.Base.metadata.create_all(engine)
+    monkeypatch.setattr(main, 'engine', engine)
+    with Session(engine) as session:
+        monitor = main.Monitor(name='incident test', url='https://example.com', interval=60, retries=0, next_check=main.now())
+        session.add(monitor)
+        session.commit()
+        mid = monitor.id
+    try:
+        yield engine, mid
+    finally:
+        main.delete(mid)
+        engine.dispose()
+
+def result(error=None):
+    return dict(status=500 if error else 200, latency_ms=10, error=error)
+
+def test_lifecycle(db):
+    engine, mid = db
+    with patch('main.probe', side_effect=[result(), result('failure'), result('failure'), result(), result('second outage')]):
+        for _ in range(5):
+            main.run_check.run(mid)
+    with Session(engine) as session:
+        rows = list(session.scalars(select(main.Incident).where(main.Incident.monitor_id == mid).order_by(main.Incident.id)))
+        assert len(rows) == 2
+        assert rows[0].resolved_at >= rows[0].started_at
+        assert rows[0].reason == 'failure'
+        assert rows[1].resolved_at is None
+    response = TestClient(main.app).get(f'/monitors/{mid}/incidents')
+    assert response.status_code == 200
+    assert len(response.json()) == 2
+    assert all(i['duration_seconds'] >= 0 for i in response.json())
+
+def test_unique_active_incident(db):
+    engine, mid = db
+    with Session(engine) as session:
+        for _ in range(2):
+            session.add(main.Incident(monitor_id=mid, started_at=main.now(), reason='failure'))
+        with pytest.raises(IntegrityError):
+            session.commit()
+
+def test_concurrent_failures_and_recovery(db):
+    engine, mid = db
+    if engine.dialect.name != 'postgresql':
+        pytest.skip('Row locking requires PostgreSQL')
+    for error in ['failure', None]:
+        with patch('main.probe', return_value=result(error)):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(lambda _: main.run_check.run(mid), range(4)))
+        with Session(engine) as session:
+            rows = list(session.scalars(select(main.Incident).where(main.Incident.monitor_id == mid)))
+            assert len(rows) == 1
+            assert (rows[0].resolved_at is None) == bool(error)
+
+def test_unknown_monitor(db):
+    assert TestClient(main.app).get('/monitors/-1/incidents').status_code == 404
