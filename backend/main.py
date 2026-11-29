@@ -3,7 +3,7 @@ from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, HttpUrl, Field
-from sqlalchemy import create_engine, String, Integer, Float, DateTime, ForeignKey, select, func
+from sqlalchemy import create_engine, String, Integer, Float, DateTime, ForeignKey, select, func, Index, text, CheckConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
 from celery import Celery
 import httpx
@@ -26,6 +26,20 @@ class Check(Base):
     status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     latency_ms: Mapped[float] = mapped_column(Float)
     error: Mapped[str | None] = mapped_column(String(200), nullable=True)
+
+class Incident(Base):
+    __tablename__ = 'incidents'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    monitor_id: Mapped[int] = mapped_column(ForeignKey('monitors.id', ondelete='CASCADE'), index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reason: Mapped[str] = mapped_column(String(200))
+    __table_args__ = (
+        Index('uq_active_incident', 'monitor_id', unique=True,
+              postgresql_where=text('resolved_at IS NULL'),
+              sqlite_where=text('resolved_at IS NULL')),
+        CheckConstraint('resolved_at IS NULL OR resolved_at >= started_at'),
+    )
 
 def now(): return datetime.now(timezone.utc)
 def validate_target(url):
@@ -62,10 +76,19 @@ def dispatch():
 @celery.task
 def run_check(mid):
     with Session(engine) as db:
-        m = db.get(Monitor,mid)
+        # Serialize probes and transitions per monitor, including deletion.
+        m = db.scalar(select(Monitor).where(Monitor.id == mid).with_for_update())
         if not m: return
         result = probe(m.url,m.retries)
-        db.add(Check(monitor_id=mid,checked_at=now(),**result)); db.commit()
+        checked_at = now()
+        db.add(Check(monitor_id=mid,checked_at=checked_at,**result))
+        active = db.scalar(select(Incident).where(
+            Incident.monitor_id == mid, Incident.resolved_at.is_(None)))
+        if result['error'] is not None and active is None:
+            db.add(Incident(monitor_id=mid, started_at=checked_at, reason=result['error']))
+        elif result['error'] is None and active is not None:
+            active.resolved_at = checked_at
+        db.commit()
 
 app = FastAPI(title='PulseWatch')
 class MonitorInput(BaseModel):
@@ -97,9 +120,26 @@ def history(mid:int):
     with Session(engine) as db:
         if not db.get(Monitor,mid): raise HTTPException(404)
         return list(db.scalars(select(Check).where(Check.monitor_id==mid).order_by(Check.id.desc()).limit(100)))
+def as_utc(value):
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+@app.get('/monitors/{mid}/incidents')
+def incidents(mid: int):
+    with Session(engine) as db:
+        if not db.get(Monitor, mid): raise HTTPException(404)
+        rows = db.scalars(select(Incident).where(Incident.monitor_id == mid)
+                          .order_by(Incident.id.desc()).limit(100))
+        current = now()
+        return [dict(id=i.id, monitor_id=i.monitor_id, started_at=i.started_at,
+                     resolved_at=i.resolved_at, reason=i.reason,
+                     duration_seconds=max(0, (as_utc(i.resolved_at or current)
+                                               - as_utc(i.started_at)).total_seconds()))
+                for i in rows]
+
 @app.delete('/monitors/{mid}',status_code=204)
 def delete(mid:int):
     with Session(engine) as db:
-        m=db.get(Monitor,mid)
+        m=db.scalar(select(Monitor).where(Monitor.id == mid).with_for_update())
         if not m: raise HTTPException(404)
+        db.query(Incident).filter_by(monitor_id=mid).delete()
         db.query(Check).filter_by(monitor_id=mid).delete(); db.delete(m); db.commit()
