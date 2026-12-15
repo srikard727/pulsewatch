@@ -1,8 +1,11 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -15,8 +18,8 @@ def db(request, tmp_path, monkeypatch):
     if not url:
         pytest.skip('Dedicated PostgreSQL test database required')
     engine = create_engine(url)
-    main.Base.metadata.create_all(engine)
     monkeypatch.setattr(main, 'engine', engine)
+    command.upgrade(Config(str(Path(__file__).with_name('alembic.ini'))), 'head')
     with Session(engine) as session:
         monitor = main.Monitor(name='incident test', url='https://example.com', interval=60, retries=0, next_check=main.now())
         session.add(monitor)
