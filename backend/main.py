@@ -106,15 +106,31 @@ def create(data: MonitorInput):
         m=Monitor(**data.model_dump(exclude={'url'}),url=str(data.url),next_check=now()); db.add(m); db.commit(); db.refresh(m); return m
 @app.get('/monitors')
 def monitors():
+    recent = Check.checked_at >= now() - timedelta(days=1)
+    # Keep the latest check even when it falls outside the uptime window.
+    stats = (
+        select(
+            Check.monitor_id,
+            func.max(Check.id).label('last_id'),
+            func.count().filter(recent).label('total'),
+            func.count().filter(recent, Check.error.is_(None)).label('good'),
+        )
+        .group_by(Check.monitor_id)
+        .subquery()
+    )
+    query = (
+        select(Monitor, stats.c.total, stats.c.good, Check)
+        .select_from(Monitor)
+        .outerjoin(stats, stats.c.monitor_id == Monitor.id)
+        .outerjoin(Check, Check.id == stats.c.last_id)
+        .order_by(Monitor.id)
+    )
     with Session(engine) as db:
-        result=[]
-        for m in db.scalars(select(Monitor).order_by(Monitor.id)):
-            recent=select(Check).where(Check.monitor_id==m.id,Check.checked_at>=now()-timedelta(days=1))
-            total=db.scalar(select(func.count()).select_from(recent.subquery()))
-            good=db.scalar(select(func.count()).select_from(recent.where(Check.error.is_(None)).subquery()))
-            last=db.scalar(select(Check).where(Check.monitor_id==m.id).order_by(Check.id.desc()).limit(1))
-            result.append(dict(id=m.id,name=m.name,url=m.url,interval=m.interval,uptime=round(100*good/total,2) if total else None,last=last))
-        return result
+        return [
+            dict(id=m.id, name=m.name, url=m.url, interval=m.interval,
+                 uptime=round(100 * good / total, 2) if total else None, last=last)
+            for m, total, good, last in db.execute(query)
+        ]
 @app.get('/monitors/{mid}/checks')
 def history(mid:int):
     with Session(engine) as db:
