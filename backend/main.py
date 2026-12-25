@@ -1,7 +1,8 @@
 import os, time, socket, ipaddress
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit
-from fastapi import FastAPI, HTTPException
+from typing import Annotated
+from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, HttpUrl, Field
 from sqlalchemy import create_engine, String, Integer, Float, DateTime, ForeignKey, select, func, Index, text, CheckConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
@@ -131,20 +132,31 @@ def monitors():
                  uptime=round(100 * good / total, 2) if total else None, last=last)
             for m, total, good, last in db.execute(query)
         ]
+
+PageSize = Annotated[int, Query(ge=1, le=100)]
+BeforeId = Annotated[int | None, Query(gt=0, le=2147483647, description="Return records with IDs below this value")]
+
+
+def history_query(model, mid, limit, before_id):
+    query = select(model).where(model.monitor_id == mid)
+    if before_id is not None:
+        query = query.where(model.id < before_id)
+    return query.order_by(model.id.desc()).limit(limit)
+
+
 @app.get('/monitors/{mid}/checks')
-def history(mid:int):
+def history(mid: int, limit: PageSize = 100, before_id: BeforeId = None):
     with Session(engine) as db:
         if not db.get(Monitor,mid): raise HTTPException(404)
-        return list(db.scalars(select(Check).where(Check.monitor_id==mid).order_by(Check.id.desc()).limit(100)))
+        return list(db.scalars(history_query(Check, mid, limit, before_id)))
 def as_utc(value):
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 @app.get('/monitors/{mid}/incidents')
-def incidents(mid: int):
+def incidents(mid: int, limit: PageSize = 100, before_id: BeforeId = None):
     with Session(engine) as db:
         if not db.get(Monitor, mid): raise HTTPException(404)
-        rows = db.scalars(select(Incident).where(Incident.monitor_id == mid)
-                          .order_by(Incident.id.desc()).limit(100))
+        rows = db.scalars(history_query(Incident, mid, limit, before_id))
         current = now()
         return [dict(id=i.id, monitor_id=i.monitor_id, started_at=i.started_at,
                      resolved_at=i.resolved_at, reason=i.reason,
