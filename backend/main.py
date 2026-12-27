@@ -18,24 +18,26 @@ class Monitor(Base):
     url: Mapped[str] = mapped_column(String(2048))
     interval: Mapped[int] = mapped_column(Integer)
     retries: Mapped[int] = mapped_column(Integer)
-    next_check: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    next_check: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 class Check(Base):
     __tablename__ = 'checks'
     id: Mapped[int] = mapped_column(primary_key=True)
-    monitor_id: Mapped[int] = mapped_column(ForeignKey('monitors.id', ondelete='CASCADE'), index=True)
+    monitor_id: Mapped[int] = mapped_column(ForeignKey('monitors.id', ondelete='CASCADE'))
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     latency_ms: Mapped[float] = mapped_column(Float)
     error: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    __table_args__ = (Index('ix_checks_monitor_id_id', 'monitor_id', 'id'),)
 
 class Incident(Base):
     __tablename__ = 'incidents'
     id: Mapped[int] = mapped_column(primary_key=True)
-    monitor_id: Mapped[int] = mapped_column(ForeignKey('monitors.id', ondelete='CASCADE'), index=True)
+    monitor_id: Mapped[int] = mapped_column(ForeignKey('monitors.id', ondelete='CASCADE'))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reason: Mapped[str] = mapped_column(String(200))
     __table_args__ = (
+        Index('ix_incidents_monitor_id_id', 'monitor_id', 'id'),
         Index('uq_active_incident', 'monitor_id', unique=True,
               postgresql_where=text('resolved_at IS NULL'),
               sqlite_where=text('resolved_at IS NULL')),

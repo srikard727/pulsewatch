@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from fastapi.testclient import TestClient
@@ -73,3 +73,19 @@ def test_concurrent_failures_and_recovery(db):
 
 def test_unknown_monitor(db):
     assert TestClient(main.app).get('/monitors/-1/incidents').status_code == 404
+
+
+def test_query_indexes_on_migrated_schema(db):
+    engine, _ = db
+    inspector = inspect(engine)
+    expected = {
+        "monitors": {"ix_monitors_next_check": ["next_check"]},
+        "checks": {"ix_checks_monitor_id_id": ["monitor_id", "id"]},
+        "incidents": {
+            "ix_incidents_monitor_id_id": ["monitor_id", "id"],
+            "uq_active_incident": ["monitor_id"],
+        },
+    }
+    for table, indexes in expected.items():
+        actual = {idx["name"]: idx["column_names"] for idx in inspector.get_indexes(table)}
+        assert actual == indexes
