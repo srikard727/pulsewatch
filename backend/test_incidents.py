@@ -1,8 +1,9 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
+import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -89,3 +90,66 @@ def test_query_indexes_on_migrated_schema(db):
     for table, indexes in expected.items():
         actual = {idx["name"]: idx["column_names"] for idx in inspector.get_indexes(table)}
         assert actual == indexes
+
+
+def test_probe_retries_control_incident_lifecycle(db):
+    """A failed attempt is not a failed check unless every attempt fails."""
+    engine, mid = db
+    with Session(engine) as session:
+        session.get(main.Monitor, mid).retries = 1
+        session.commit()
+
+    outcomes = iter([
+        httpx.ConnectTimeout, 200,  # Recovery within the check: no incident.
+        httpx.ConnectTimeout, httpx.ReadTimeout,  # Exhaustion: open incident.
+        httpx.ReadTimeout, 204,  # Recovery within the check: resolve incident.
+    ])
+    real_client = httpx.Client
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        outcome = next(outcomes)
+        if isinstance(outcome, type):
+            raise outcome("simulated timeout", request=request)
+        return httpx.Response(outcome)
+
+    def client_factory(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    def persisted_results():
+        with Session(engine) as session:
+            checks = session.scalars(select(main.Check).where(
+                main.Check.monitor_id == mid).order_by(main.Check.id)).all()
+            incidents = session.scalars(select(main.Incident).where(
+                main.Incident.monitor_id == mid)).all()
+            return [(c.status, c.error) for c in checks], incidents
+
+    with (
+        patch("main.validate_target"),
+        patch("main.httpx.Client", side_effect=client_factory),
+        patch("main.time.sleep") as sleep,
+    ):
+        main.run_check.run(mid)
+        checks, incidents = persisted_results()
+        assert checks == [(200, None)]
+        assert incidents == []
+
+        main.run_check.run(mid)
+        checks, incidents = persisted_results()
+        assert checks == [(200, None), (None, "ReadTimeout")]
+        assert len(incidents) == 1
+        assert incidents[0].reason == "ReadTimeout"
+        assert incidents[0].resolved_at is None
+        incident_id = incidents[0].id
+
+        main.run_check.run(mid)
+        checks, incidents = persisted_results()
+        assert checks == [(200, None), (None, "ReadTimeout"), (204, None)]
+        assert len(incidents) == 1
+        assert incidents[0].id == incident_id
+        assert incidents[0].resolved_at is not None
+        assert incidents[0].resolved_at >= incidents[0].started_at
+
+    assert len(requests) == 6
+    assert sleep.call_args_list == [call(1)] * 3
